@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <!-- Укажите путь к папке с Assembly-CSharp.dll, PlayMaker.dll и UnityEngine*.dll -->
+    <HollowKnightRefs>./Refs</HollowKnightRefs>
+    <!-- Готовая папка для копирования на телефон в Android/data/com.TeamCherry.HollowKnight/files/Mods/ -->
+    <OutputModsDir>./Dist/NightmarePantheon</OutputModsDir>
+  </PropertyGroup>
+</Project>

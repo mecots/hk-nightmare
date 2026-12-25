@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>NightmarePantheon</AssemblyName>
+    <RootNamespace>NightmarePantheon</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <Optimize>true</Optimize>
+    <Deterministic>true</Deterministic>
+    <OutputType>Library</OutputType>
+    <Version>1.1.0</Version>
+    <Authors>NightmarePantheon</Authors>
+    <Description>Extreme Hall of Gods overhaul ported for Team Spore Hollow Knight Android Port (HKAPI).</Description>
+  </PropertyGroup>
+
+  <Import Project="LocalBuildProperties.props" Condition="Exists('LocalBuildProperties.props')" />
+
+  <PropertyGroup>
+    <!-- Папка с DLL из ПК-версии Hollow Knight 1.5.78 (с HKAPI) или извлечёнными из APK Team Spore -->
+    <HollowKnightRefs Condition="'$(HollowKnightRefs)' == ''">./Refs</HollowKnightRefs>
+    <OutputModsDir Condition="'$(OutputModsDir)' == ''">./Dist/NightmarePantheon</OutputModsDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(HollowKnightRefs)/Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="PlayMaker">
+      <HintPath>$(HollowKnightRefs)/PlayMaker.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(HollowKnightRefs)/UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(HollowKnightRefs)/UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.Physics2DModule">
+      <HintPath>$(HollowKnightRefs)/UnityEngine.Physics2DModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="PackageAndroidMod" AfterTargets="Build">
+    <MakeDir Directories="$(OutputModsDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(OutputModsDir)" />
+  </Target>
+
+</Project>
