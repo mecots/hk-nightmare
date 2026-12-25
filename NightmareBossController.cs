@@ -4,48 +4,56 @@ using UnityEngine;
 namespace NightmarePantheon
 {
     /// <summary>
-    /// Android-оптимизированный контроллер босса для порта Team Spore:
-    /// - переиспользование лимитированного пула снарядов (без лагов/GC на телефоне)
-    /// - более крупный контрастный визуал сфер для маленького экрана
-    /// - фазы ярости (66% и 33% HP), контратаки, метеоры и теневой клон
+    /// Обновлённый контроллер v2.0 с УНИКАЛЬНЫМИ новыми атаками и фазами для боссов Зала Богов:
+    /// - телеграфированные лазеры / алые нити / разрезы (горизонтальные, вертикальные, диагональные)
+    /// - столбы Бездны и Алого Пламени из земли
+    /// - вращающийся огненный/световой крест
+    /// - ловушки из нацеленных копий вокруг игрока
+    /// - теневые фантомы с телеграфированными рывками
+    /// - индивидуальные 2-я и 3-я фазы для ключевых боссов
     /// </summary>
     public class NightmareBossController : MonoBehaviour
     {
         private HealthManager _hm;
         private ModSettings _settings;
         private BossProfile _profile;
+        private string _scenePrefix;
 
         private int _maxHp;
         private int _lastHp;
         private int _phase = 1;
 
-        private float _hazardTimer;
+        private float _specialTimer = 1.6f;
+        private float _secondaryTimer = 3.2f;
         private float _retaliationCooldown;
-        private float _fsmRescanTimer = 0.75f;
-        private bool _cloneSpawned;
+        private float _fsmRescanTimer = 0.85f;
+        private bool _phase2Triggered;
+        private bool _phase3Triggered;
+        private int _attackIndex;
 
+        private static Sprite _pixelSprite;
         private static Sprite _orbSprite;
         private static Sprite _shardSprite;
 
-        private readonly List<GameObject> _activeProjectiles = new List<GameObject>();
-        private readonly List<GameObject> _spawnedClones = new List<GameObject>();
+        private readonly List<GameObject> _activeHazards = new List<GameObject>();
 
         public void Initialize(HealthManager hm, ModSettings settings, BossProfile profile)
         {
             _hm = hm;
             _settings = settings;
             _profile = profile;
+            _scenePrefix = profile != null ? profile.ScenePrefix : string.Empty;
 
             float hpScale = Mathf.Max(1.0f, _settings.HpMultiplier * (_profile.HpScale / 1.55f));
-            _maxHp = Mathf.Max(100, Mathf.RoundToInt(_hm.hp * hpScale));
+            _maxHp = Mathf.Max(120, Mathf.RoundToInt(_hm.hp * hpScale));
             _hm.hp = _maxHp;
             _lastHp = _maxHp;
 
-            _hazardTimer = _profile.HazardInterval * 0.75f;
+            _specialTimer = Mathf.Max(1.1f, _profile.HazardInterval * 0.72f);
+            _secondaryTimer = 2.9f;
 
-            // Патчим все FSM босса сразу при инициализации (без MonoMod детуров)
             FsmNightmarePatcher.PatchGameObjectHierarchy(gameObject, _settings, _profile);
-            ApplyVisualTint(new Color(1.0f, 0.78f, 0.78f, 1.0f));
+            ApplyVisualTint(new Color(1.0f, 0.84f, 0.84f, 1.0f));
         }
 
         private void Update()
@@ -58,226 +66,398 @@ namespace NightmarePantheon
                 return;
             }
 
-            // Периодически допатчиваем динамически создаваемые дочерние FSM (например, снаряды)
             _fsmRescanTimer -= Time.deltaTime;
             if (_fsmRescanTimer <= 0f)
             {
-                _fsmRescanTimer = 1.25f;
+                _fsmRescanTimer = 1.3f;
                 FsmNightmarePatcher.PatchGameObjectHierarchy(gameObject, _settings, _profile);
             }
 
-            // Чистка уничтоженных объектов
-            _activeProjectiles.RemoveAll(o => o == null);
-            _spawnedClones.RemoveAll(o => o == null);
+            _activeHazards.RemoveAll(o => o == null);
 
-            // Фазы ярости
+            // Проверка перехода в новые фазы
             float ratio = (float)_hm.hp / Mathf.Max(1, _maxHp);
             if (_settings.EnableEnragePhases)
             {
-                if (_phase < 3 && ratio <= 0.33f)
+                if (!_phase2Triggered && ratio <= 0.62f)
                 {
-                    _phase = 3;
-                    ApplyVisualTint(new Color(1.0f, 0.22f, 0.35f, 1.0f));
-                    SpawnProjectileRing(_profile.RingProjectileCount + 4, 12.8f * _settings.ProjectileSpeedMultiplier, Color.magenta);
-                    if (_settings.EnableShadowClones && _profile.AllowClone && !_cloneSpawned)
-                        SpawnShadowClone();
-                }
-                else if (_phase < 2 && ratio <= 0.66f)
-                {
+                    _phase2Triggered = true;
                     _phase = 2;
-                    ApplyVisualTint(new Color(1.0f, 0.45f, 0.45f, 1.0f));
-                    SpawnProjectileRing(_profile.RingProjectileCount + 2, 11.0f * _settings.ProjectileSpeedMultiplier, new Color(1f, 0.15f, 0.2f));
-                    if (_settings.EnableShadowClones && _profile.AllowClone && !_cloneSpawned && _settings.Preset != DifficultyPreset.Torment)
-                        SpawnShadowClone();
+                    OnEnterPhase2();
+                }
+                if (!_phase3Triggered && ratio <= 0.30f)
+                {
+                    _phase3Triggered = true;
+                    _phase = 3;
+                    OnEnterPhase3();
                 }
             }
 
-            // Контратака при получении урона
+            // Контратака при ударе (вместо спама шариками — теперь быстрое нацеленное копьё/разрез!)
             _retaliationCooldown -= Time.deltaTime;
             if (_settings.EnableRetaliationBursts && _hm.hp < _lastHp && _retaliationCooldown <= 0f)
             {
-                _retaliationCooldown = _phase == 3 ? 0.65f : 1.0f;
-                SpawnHomingBurst(_phase == 3 ? 3 : 2);
+                _retaliationCooldown = _phase == 3 ? 0.95f : 1.45f;
+                SpawnAimedSpearTrap(_phase == 3 ? 2 : 1, new Color(1.0f, 0.16f, 0.35f), 0.38f);
             }
             _lastHp = _hm.hp;
 
-            // Периодический хаос на арене
-            _hazardTimer -= Time.deltaTime;
-            if (_hazardTimer <= 0f)
+            // Основная уникальная атака босса
+            _specialTimer -= Time.deltaTime;
+            if (_specialTimer <= 0f)
             {
-                float speedScale = _phase == 3 ? 0.56f : (_phase == 2 ? 0.74f : 1.0f);
-                _hazardTimer = Mathf.Max(0.55f, _profile.HazardInterval * speedScale / Mathf.Max(1f, _settings.SpeedMultiplier * 0.72f));
-                TriggerArenaChaos();
+                float phaseMult = _phase == 3 ? 0.56f : (_phase == 2 ? 0.74f : 1.0f);
+                _specialTimer = Mathf.Max(0.95f, _profile.HazardInterval * 1.15f * phaseMult / Mathf.Max(1f, _settings.SpeedMultiplier * 0.7f));
+                ExecuteSignatureAttack();
+            }
+
+            // Дополнительная фазовая атака во 2-й и 3-й фазах
+            if (_phase >= 2)
+            {
+                _secondaryTimer -= Time.deltaTime;
+                if (_secondaryTimer <= 0f)
+                {
+                    _secondaryTimer = _phase == 3 ? 2.6f : 3.9f;
+                    ExecutePhaseBonusAttack();
+                }
             }
         }
 
-        private bool CanSpawnProjectile()
+        private void OnEnterPhase2()
         {
-            return _activeProjectiles.Count < Mathf.Max(8, _settings.MaxActiveProjectiles);
+            ApplyVisualTint(new Color(1.0f, 0.45f, 0.45f, 1.0f));
+            Color theme = GetBossThemeColor();
+
+            if (IsGrimm())
+            {
+                // Фаза 2 Гримма: вращающийся огненный крест
+                SpawnRotatingLaserCross(transform.position, 4, 24f, 0.55f, 38f, 3.8f, theme);
+            }
+            else if (IsRadiance())
+            {
+                // Фаза 2 Лучезарности: плотная решётка золотых лучей
+                SpawnBeamVolley(5, true, new Color(1.0f, 0.92f, 0.4f), 0.5f);
+            }
+            else if (IsPureVessel())
+            {
+                // Фаза 2 Чистого Сосуда: волна столбов Бездны снизу
+                SpawnGroundPillarWave(6, new Color(0.55f, 0.25f, 1.0f), 0.55f, 0.14f);
+            }
+            else if (IsHornet() || IsMantis())
+            {
+                // Фаза 2 Хорнет / Сестёр Боя: клетка нитей + теневой фантом-копейщик
+                SpawnHorizontalSlashBarrage(3, theme, 0.48f);
+                if (_settings.EnableShadowClones)
+                    SpawnDashingPhantom(theme);
+            }
+            else
+            {
+                // Для остальных боссов: нацеленный капкан копий + волна столбов
+                SpawnAimedSpearTrap(4, theme, 0.5f);
+            }
         }
 
-        private void TriggerArenaChaos()
+        private void OnEnterPhase3()
+        {
+            ApplyVisualTint(new Color(1.0f, 0.18f, 0.35f, 1.0f));
+            Color theme = IsPureVessel() ? new Color(0.45f, 0.1f, 1.0f) : Color.magenta;
+
+            if (IsGrimm())
+            {
+                // Фаза 3 Гримма «Последний вальс»: 6-лучевой вращающийся крест + столбы пламени
+                SpawnRotatingLaserCross(transform.position, 6, 26f, 0.55f, 52f, 4.6f, new Color(1.0f, 0.12f, 0.2f));
+                SpawnPillarChase(5, new Color(1.0f, 0.25f, 0.08f), 0.48f, 0.28f);
+            }
+            else if (IsRadiance())
+            {
+                // Фаза 3 Лучезарности «Неугасимый свет»: крест + косые лучи
+                SpawnRotatingLaserCross(GetHeroPosition(), 4, 28f, 0.55f, 34f, 4.0f, new Color(1.0f, 0.95f, 0.55f));
+                SpawnBeamVolley(6, false, new Color(1.0f, 0.85f, 0.3f), 0.45f);
+            }
+            else if (IsPureVessel())
+            {
+                // Фаза 3 Чистого Сосуда «Усмирение Пустоты»: двойной шквал столбов + вращающиеся клинки
+                SpawnRotatingLaserCross(transform.position, 4, 25f, 0.5f, 48f, 4.2f, new Color(0.75f, 0.4f, 1.0f));
+                SpawnGroundPillarWave(7, new Color(0.35f, 0.05f, 0.8f), 0.46f, 0.1f);
+            }
+            else if (IsHornet() || IsMantis())
+            {
+                // Фаза 3: двойная клетка (крест) + ещё один фантом
+                SpawnCrossGrid(theme, 0.45f);
+                if (_settings.EnableShadowClones)
+                    SpawnDashingPhantom(new Color(0.85f, 0.1f, 0.45f));
+            }
+            else
+            {
+                // Финальная фаза берсерка для остальных боссов
+                SpawnGroundPillarWave(6, theme, 0.48f, 0.12f);
+                SpawnAimedSpearTrap(5, theme, 0.42f);
+            }
+        }
+
+        private void ExecuteSignatureAttack()
         {
             if (!_settings.EnableBulletHell && !_settings.EnableArenaHazards) return;
+            _attackIndex++;
+            Color theme = GetBossThemeColor();
 
-            switch (_profile.Style)
+            if (IsGrimm())
             {
-                case ChaosStyle.ProjectileStorm:
-                    if (_settings.EnableBulletHell)
-                        SpawnProjectileRing(_profile.RingProjectileCount + (_phase - 1) * 2, 10.0f * _settings.ProjectileSpeedMultiplier, new Color(1f, 0.15f, 0.3f));
-                    break;
-
-                case ChaosStyle.MeteorRain:
-                    if (_settings.EnableArenaHazards)
-                        SpawnMeteorRain(2 + _phase);
-                    break;
-
-                case ChaosStyle.DashFrenzy:
-                    if (_settings.EnableBulletHell)
-                        SpawnHomingBurst(2 + (_phase == 3 ? 1 : 0));
-                    if (_settings.EnableArenaHazards && _phase >= 2)
-                        SpawnMeteorRain(2);
-                    break;
-
-                case ChaosStyle.VoidPulse:
-                    if (_settings.EnableBulletHell)
-                        SpawnProjectileRing(_profile.RingProjectileCount, 9.0f * _settings.ProjectileSpeedMultiplier, new Color(0.75f, 0.15f, 1.0f));
-                    if (_settings.EnableArenaHazards)
-                        SpawnVoidShockwave();
-                    break;
-
-                case ChaosStyle.SwarmOverload:
-                default:
-                    if (_settings.EnableBulletHell)
-                        SpawnProjectileRing(Mathf.Max(6, _profile.RingProjectileCount - 2), 9.5f * _settings.ProjectileSpeedMultiplier, new Color(1f, 0.38f, 0.1f));
-                    if (_settings.EnableArenaHazards)
-                        SpawnMeteorRain(2);
-                    break;
+                switch (_attackIndex % 3)
+                {
+                    case 0: SpawnPillarChase(_phase == 3 ? 5 : 3, new Color(1.0f, 0.2f, 0.08f), 0.52f, 0.34f); break;
+                    case 1: SpawnRotatingLaserCross(transform.position, 4, 22f, 0.5f, _phase == 3 ? 46f : 32f, 2.8f, theme); break;
+                    case 2: SpawnAimedSpearTrap(_phase == 3 ? 5 : 3, theme, 0.45f); break;
+                }
+            }
+            else if (IsRadiance())
+            {
+                switch (_attackIndex % 3)
+                {
+                    case 0: SpawnBeamVolley(_phase == 3 ? 6 : 4, true, new Color(1.0f, 0.92f, 0.42f), 0.52f); break;
+                    case 1: SpawnBeamVolley(_phase == 3 ? 5 : 3, false, new Color(1.0f, 0.85f, 0.25f), 0.48f); break;
+                    case 2: SpawnRotatingLaserCross(GetHeroPosition(), 4, 24f, 0.52f, 26f, 2.6f, new Color(1.0f, 0.95f, 0.5f)); break;
+                }
+            }
+            else if (IsPureVessel())
+            {
+                switch (_attackIndex % 3)
+                {
+                    case 0: SpawnGroundPillarWave(_phase == 3 ? 7 : 5, new Color(0.62f, 0.35f, 1.0f), 0.52f, 0.14f); break;
+                    case 1: SpawnCrossGrid(new Color(0.85f, 0.72f, 1.0f), 0.48f); break;
+                    case 2: SpawnAimedSpearTrap(_phase == 3 ? 6 : 4, new Color(0.7f, 0.4f, 1.0f), 0.42f); break;
+                }
+            }
+            else if (IsHornet() || IsMantis())
+            {
+                switch (_attackIndex % 3)
+                {
+                    case 0: SpawnHorizontalSlashBarrage(_phase == 3 ? 4 : 2, theme, 0.46f); break;
+                    case 1: SpawnAimedSpearTrap(_phase == 3 ? 5 : 3, theme, 0.42f); break;
+                    case 2: SpawnCrossGrid(theme, 0.50f); break;
+                }
+            }
+            else if (IsDreamWarrior())
+            {
+                switch (_attackIndex % 2)
+                {
+                    case 0: SpawnAimedSpearTrap(_phase == 3 ? 6 : 4, new Color(1.0f, 0.75f, 0.25f), 0.44f); break;
+                    case 1: SpawnBeamVolley(_phase == 3 ? 5 : 3, false, new Color(1.0f, 0.65f, 0.2f), 0.52f); break;
+                }
+            }
+            else
+            {
+                // Тяжёлые и прочие боссы: сейсмические столбы, разрезы и нацеленные копья
+                switch (_attackIndex % 3)
+                {
+                    case 0: SpawnGroundPillarWave(_phase == 3 ? 6 : 4, theme, 0.55f, 0.15f); break;
+                    case 1: SpawnHorizontalSlashBarrage(_phase == 3 ? 3 : 2, theme, 0.5f); break;
+                    case 2: SpawnAimedSpearTrap(_phase == 3 ? 4 : 3, theme, 0.48f); break;
+                }
             }
         }
 
-        private void SpawnProjectileRing(int count, float speed, Color color)
+        private void ExecutePhaseBonusAttack()
         {
-            Vector3 origin = transform.position;
-            float phaseOffset = Time.time * 1.25f;
+            Color theme = GetBossThemeColor();
+            if (_phase == 3 && _settings.EnableShadowClones && (_attackIndex % 2 == 0))
+            {
+                SpawnDashingPhantom(theme);
+            }
+            else
+            {
+                SpawnAimedSpearTrap(_phase == 3 ? 4 : 2, theme, 0.45f);
+            }
+        }
+
+        // ==================== НОВЫЕ ТИПЫ АТАК ====================
+
+        /// <summary>1. Волна вертикальных столбов (Бездны / Огня / Шипов) по арене с честным телеграфом.</summary>
+        private void SpawnGroundPillarWave(int count, Color color, float telegraph, float stepDelay)
+        {
+            Vector3 heroPos = GetHeroPosition();
+            float spacing = 2.55f;
+            float startX = heroPos.x - spacing * (count - 1) * 0.5f;
+            float baseY = heroPos.y - 2.2f;
 
             for (int i = 0; i < count; i++)
             {
-                if (!CanSpawnProjectile()) break;
-                float angle = phaseOffset + (Mathf.PI * 2f * i) / count;
-                Vector2 dir = new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
-                CreateHazardProjectile(origin, dir * speed, color, 0.56f, 4.0f, false);
+                float delay = i * stepDelay;
+                float x = startX + i * spacing;
+                CreateTelegraphedBeam(new Vector3(x, baseY + 8f, 0f), 90f, 22f, 0.9f, telegraph + delay, 0.36f, color);
             }
         }
 
-        private void SpawnHomingBurst(int count)
+        /// <summary>2. Серия столбов пламени, бьющих прямо по позиции игрока с интервалом.</summary>
+        private void SpawnPillarChase(int count, Color color, float telegraph, float interval)
         {
-            HeroController hero = HeroController.instance;
-            if (hero == null) return;
+            GameObject spawner = new GameObject("NightmarePillarChase");
+            var runner = spawner.AddComponent<DelayedSequenceRunner>();
+            runner.Init(count, interval, () =>
+            {
+                if (_hm == null || _hm.isDead) return;
+                Vector3 hp = GetHeroPosition();
+                CreateTelegraphedBeam(new Vector3(hp.x, hp.y + 5f, 0f), 90f, 24f, 1.05f, telegraph, 0.38f, color);
+            });
+            TrackHazard(spawner);
+        }
 
-            Vector3 origin = transform.position;
-            Vector2 toHero = ((Vector2)(hero.transform.position - origin)).normalized;
-            float baseAngle = Mathf.Atan2(toHero.y, toHero.x);
-            float spread = 0.25f;
+        /// <summary>3. Залп длинных вертикальных или косых лучей.</summary>
+        private void SpawnBeamVolley(int count, bool vertical, Color color, float telegraph)
+        {
+            Vector3 heroPos = GetHeroPosition();
+            for (int i = 0; i < count; i++)
+            {
+                float angle = vertical ? 90f : (35f + i * (110f / Mathf.Max(1, count - 1)));
+                float offsetX = (i - (count - 1) * 0.5f) * 3.1f;
+                Vector3 pos = new Vector3(heroPos.x + offsetX, heroPos.y + 2f, 0f);
+                CreateTelegraphedBeam(pos, angle, 28f, 0.65f, telegraph + i * 0.08f, 0.32f, color);
+            }
+        }
+
+        /// <summary>4. Горизонтальные разрезы / алые нити на разной высоте.</summary>
+        private void SpawnHorizontalSlashBarrage(int count, Color color, float telegraph)
+        {
+            Vector3 heroPos = GetHeroPosition();
+            for (int i = 0; i < count; i++)
+            {
+                float offsetY = (i - (count - 1) * 0.5f) * 2.15f;
+                Vector3 pos = new Vector3(heroPos.x, heroPos.y + offsetY, 0f);
+                CreateTelegraphedBeam(pos, 0f, 28f, 0.55f, telegraph + i * 0.09f, 0.28f, color);
+            }
+        }
+
+        /// <summary>5. Перекрёстная решётка (плюс или крест прямо на игроке).</summary>
+        private void SpawnCrossGrid(Color color, float telegraph)
+        {
+            Vector3 heroPos = GetHeroPosition();
+            float baseAngle = (_attackIndex % 2 == 0) ? 0f : 45f;
+            CreateTelegraphedBeam(heroPos, baseAngle, 28f, 0.6f, telegraph, 0.34f, color);
+            CreateTelegraphedBeam(heroPos, baseAngle + 90f, 28f, 0.6f, telegraph, 0.34f, color);
+        }
+
+        /// <summary>6. Кольцо нацеленных копий, замирающих вокруг игрока и пронзающих центр.</summary>
+        private void SpawnAimedSpearTrap(int count, Color color, float telegraph)
+        {
+            Vector3 target = GetHeroPosition();
+            float radius = 6.2f;
+            float baseAngle = Time.time * 1.4f;
 
             for (int i = 0; i < count; i++)
             {
-                if (!CanSpawnProjectile()) break;
-                float offset = (i - (count - 1) * 0.5f) * spread;
-                float a = baseAngle + offset;
-                Vector2 dir = new Vector2(Mathf.Cos(a), Mathf.Sin(a));
-                float speed = 12.2f * _settings.ProjectileSpeedMultiplier;
-                CreateHazardProjectile(origin, dir * speed, new Color(1f, 0.08f, 0.45f), 0.50f, 3.4f, _phase == 3);
+                float a = baseAngle + (Mathf.PI * 2f * i) / count;
+                Vector3 pos = target + new Vector3(Mathf.Cos(a) * radius, Mathf.Sin(a) * radius, 0f);
+                float deg = Mathf.Atan2(target.y - pos.y, target.x - pos.x) * Mathf.Rad2Deg;
+                CreateTelegraphedBeam(pos, deg, 16f, 0.42f, telegraph, 0.28f, color);
             }
         }
 
-        private void SpawnMeteorRain(int count)
+        /// <summary>7. Вращающийся огненный/световой крест.</summary>
+        private void SpawnRotatingLaserCross(Vector3 center, int arms, float length, float telegraph, float rotSpeedDeg, float duration, Color color)
         {
-            HeroController hero = HeroController.instance;
-            Vector3 center = hero != null ? hero.transform.position : transform.position;
-
-            for (int i = 0; i < count; i++)
-            {
-                if (!CanSpawnProjectile()) break;
-                float x = center.x + Random.Range(-7.0f, 7.0f);
-                float y = center.y + Random.Range(9.0f, 13.0f);
-                Vector2 vel = new Vector2(Random.Range(-1.2f, 1.2f), -11.8f * _settings.ProjectileSpeedMultiplier);
-                CreateHazardProjectile(new Vector3(x, y, 0f), vel, new Color(1.0f, 0.22f, 0.1f), 0.62f, 3.0f, false, true);
-            }
+            GameObject root = new GameObject("NightmareLaserCross");
+            root.transform.position = center;
+            var cross = root.AddComponent<RotatingCrossBehaviour>();
+            cross.Init(arms, length, 0.52f, telegraph, rotSpeedDeg, duration, color, GetDamage());
+            TrackHazard(root);
         }
 
-        private void SpawnVoidShockwave()
+        /// <summary>8. Теневой фантом-копейщик, делающий телеграфированный рывок сквозь игрока.</summary>
+        private void SpawnDashingPhantom(Color color)
         {
-            if (!CanSpawnProjectile()) return;
-            Vector3 origin = transform.position;
-            CreateHazardProjectile(origin, Vector2.left * (10.5f * _settings.ProjectileSpeedMultiplier), new Color(0.65f, 0.1f, 1.0f), 0.78f, 3.5f, false);
-            if (CanSpawnProjectile())
-                CreateHazardProjectile(origin, Vector2.right * (10.5f * _settings.ProjectileSpeedMultiplier), new Color(0.65f, 0.1f, 1.0f), 0.78f, 3.5f, false);
+            Vector3 heroPos = GetHeroPosition();
+            float side = Random.value > 0.5f ? 1f : -1f;
+            Vector3 start = new Vector3(heroPos.x + side * 8.5f, heroPos.y + Random.Range(-0.8f, 1.4f), 0f);
+            float angle = side > 0 ? 180f : 0f;
+
+            // Сначала тонкая полоса-телеграф траектории рывка
+            CreateTelegraphedBeam(new Vector3(heroPos.x, start.y, 0f), angle, 24f, 0.72f, 0.45f, 0.24f, color);
+
+            // Затем сам стремительно пролетающий фантом
+            GameObject phantom = new GameObject("NightmarePhantomDash");
+            phantom.transform.position = start;
+            phantom.layer = 17;
+
+            var sr = phantom.AddComponent<SpriteRenderer>();
+            sr.sprite = GetOrbSprite();
+            sr.color = new Color(color.r, color.g, color.b, 0.95f);
+            sr.sortingOrder = 55;
+            phantom.transform.localScale = new Vector3(1.55f, 0.95f, 1f);
+
+            var col = phantom.AddComponent<CircleCollider2D>();
+            col.isTrigger = true;
+            col.radius = 0.45f;
+
+            var dmg = phantom.AddComponent<DamageHero>();
+            dmg.damageDealt = GetDamage();
+            dmg.hazardType = 1;
+
+            var mover = phantom.AddComponent<PhantomDashBehaviour>();
+            mover.Init(new Vector2(-side * 22f, 0f), 0.42f, 1.35f);
+            TrackHazard(phantom);
         }
 
-        private void SpawnShadowClone()
-        {
-            _cloneSpawned = true;
-            GameObject clone = new GameObject("NightmareShadowClone_" + gameObject.name);
-            clone.transform.position = transform.position + new Vector3(Random.Range(-3.2f, 3.2f), Random.Range(0.5f, 2.2f), 0f);
-            clone.layer = 17;
+        // ==================== ПОСТРОЕНИЕ ЛУЧА ====================
 
-            SpriteRenderer sr = clone.AddComponent<SpriteRenderer>();
-            sr.sprite = GetOrCreateOrbSprite();
-            sr.color = new Color(0.35f, 0.0f, 0.5f, 0.95f);
+        private void CreateTelegraphedBeam(Vector3 center, float angleDeg, float length, float width, float telegraph, float activeTime, Color color)
+        {
+            if (_activeHazards.Count > Mathf.Max(20, _settings.MaxActiveProjectiles + 14))
+                return;
+
+            GameObject beam = new GameObject("NightmareBeam");
+            beam.transform.position = center;
+            beam.transform.rotation = Quaternion.Euler(0f, 0f, angleDeg);
+            beam.layer = 17;
+
+            var sr = beam.AddComponent<SpriteRenderer>();
+            sr.sprite = GetPixelSprite();
             sr.sortingOrder = 52;
-            clone.transform.localScale = Vector3.one * 1.25f;
 
-            CircleCollider2D col = clone.AddComponent<CircleCollider2D>();
+            var col = beam.AddComponent<BoxCollider2D>();
             col.isTrigger = true;
-            col.radius = 0.55f;
+            col.size = new Vector2(1f, 1f);
+            col.enabled = false;
 
-            DamageHero dmg = clone.AddComponent<DamageHero>();
-            dmg.damageDealt = _settings.InstantKillMode ? 99 : Mathf.Min(3, 1 + _settings.ExtraContactDamage);
+            var dmg = beam.AddComponent<DamageHero>();
+            dmg.damageDealt = GetDamage();
             dmg.hazardType = 1;
 
-            ShadowCloneBehaviour behaviour = clone.AddComponent<ShadowCloneBehaviour>();
-            behaviour.Init(transform, _settings);
-
-            _spawnedClones.Add(clone);
+            var behaviour = beam.AddComponent<TelegraphedBeamBehaviour>();
+            behaviour.Init(sr, col, length, width, telegraph, activeTime, color);
+            TrackHazard(beam);
         }
 
-        private void CreateHazardProjectile(
-            Vector3 position,
-            Vector2 velocity,
-            Color color,
-            float scale,
-            float lifetime,
-            bool homing,
-            bool isShard = false)
+        private void TrackHazard(GameObject go)
         {
-            GameObject proj = new GameObject("NightmareHazard");
-            proj.transform.position = position;
-            proj.transform.localScale = Vector3.one * scale;
-            proj.layer = 17;
+            if (go != null) _activeHazards.Add(go);
+        }
 
-            SpriteRenderer sr = proj.AddComponent<SpriteRenderer>();
-            sr.sprite = isShard ? GetOrCreateShardSprite() : GetOrCreateOrbSprite();
-            sr.color = color;
-            sr.sortingOrder = 50;
+        private int GetDamage()
+        {
+            return _settings.InstantKillMode ? 99 : Mathf.Min(3, 1 + _settings.ExtraContactDamage);
+        }
 
-            CircleCollider2D col = proj.AddComponent<CircleCollider2D>();
-            col.isTrigger = true;
-            col.radius = isShard ? 0.36f : 0.42f;
+        private Vector3 GetHeroPosition()
+        {
+            return HeroController.instance != null ? HeroController.instance.transform.position : transform.position;
+        }
 
-            Rigidbody2D rb = proj.AddComponent<Rigidbody2D>();
-            rb.gravityScale = 0f;
-            rb.isKinematic = true;
-            rb.velocity = velocity;
+        private bool IsGrimm() => _scenePrefix.Contains("GG_Grimm");
+        private bool IsRadiance() => _scenePrefix.Contains("GG_Radiance");
+        private bool IsPureVessel() => _scenePrefix.Contains("GG_Hollow_Knight");
+        private bool IsHornet() => _scenePrefix.Contains("GG_Hornet");
+        private bool IsMantis() => _scenePrefix.Contains("GG_Mantis_Lords");
+        private bool IsDreamWarrior() => _scenePrefix.Contains("GG_Ghost_");
 
-            DamageHero dmg = proj.AddComponent<DamageHero>();
-            dmg.damageDealt = _settings.InstantKillMode ? 99 : Mathf.Min(3, 1 + _settings.ExtraContactDamage);
-            dmg.hazardType = 1;
-
-            NightmareProjectile projBehaviour = proj.AddComponent<NightmareProjectile>();
-            projBehaviour.Init(rb, velocity, lifetime, homing);
-
-            _activeProjectiles.Add(proj);
+        private Color GetBossThemeColor()
+        {
+            if (IsGrimm()) return new Color(1.0f, 0.14f, 0.22f);
+            if (IsRadiance()) return new Color(1.0f, 0.9f, 0.35f);
+            if (IsPureVessel()) return new Color(0.68f, 0.38f, 1.0f);
+            if (IsHornet()) return new Color(1.0f, 0.28f, 0.42f);
+            if (IsMantis()) return new Color(0.25f, 1.0f, 0.78f);
+            if (IsDreamWarrior()) return new Color(1.0f, 0.72f, 0.22f);
+            return new Color(1.0f, 0.22f, 0.32f);
         }
 
         private void ApplyVisualTint(Color tint)
@@ -297,13 +477,9 @@ namespace NightmarePantheon
 
         private void CleanupAll()
         {
-            for (int i = 0; i < _activeProjectiles.Count; i++)
-                if (_activeProjectiles[i] != null) Destroy(_activeProjectiles[i]);
-            _activeProjectiles.Clear();
-
-            for (int i = 0; i < _spawnedClones.Count; i++)
-                if (_spawnedClones[i] != null) Destroy(_spawnedClones[i]);
-            _spawnedClones.Clear();
+            for (int i = 0; i < _activeHazards.Count; i++)
+                if (_activeHazards[i] != null) Destroy(_activeHazards[i]);
+            _activeHazards.Clear();
         }
 
         private void OnDestroy()
@@ -311,10 +487,22 @@ namespace NightmarePantheon
             CleanupAll();
         }
 
-        private static Sprite GetOrCreateOrbSprite()
+        public static Sprite GetPixelSprite()
+        {
+            if (_pixelSprite != null) return _pixelSprite;
+            Texture2D tex = new Texture2D(4, 4, TextureFormat.ARGB32, false);
+            for (int y = 0; y < 4; y++)
+                for (int x = 0; x < 4; x++)
+                    tex.SetPixel(x, y, Color.white);
+            tex.Apply();
+            _pixelSprite = Sprite.Create(tex, new Rect(0, 0, 4, 4), new Vector2(0.5f, 0.5f), 4f);
+            return _pixelSprite;
+        }
+
+        public static Sprite GetOrbSprite()
         {
             if (_orbSprite != null) return _orbSprite;
-            const int size = 32; // Меньшая текстура — экономия VRAM на Android
+            const int size = 32;
             Texture2D tex = new Texture2D(size, size, TextureFormat.ARGB32, false);
             float center = (size - 1) * 0.5f;
             for (int y = 0; y < size; y++)
@@ -328,106 +516,204 @@ namespace NightmarePantheon
                         float core = dist < 0.42f ? 1f : 0.75f;
                         tex.SetPixel(x, y, new Color(core, core, core, alpha));
                     }
-                    else
-                    {
-                        tex.SetPixel(x, y, Color.clear);
-                    }
+                    else tex.SetPixel(x, y, Color.clear);
                 }
             }
             tex.Apply();
             _orbSprite = Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 32f);
             return _orbSprite;
         }
+    }
 
-        private static Sprite GetOrCreateShardSprite()
+    public class TelegraphedBeamBehaviour : MonoBehaviour
+    {
+        private SpriteRenderer _sr;
+        private BoxCollider2D _col;
+        private float _length;
+        private float _width;
+        private float _telegraph;
+        private float _activeTime;
+        private Color _color;
+        private float _timer;
+        private bool _activated;
+
+        public void Init(SpriteRenderer sr, BoxCollider2D col, float length, float width, float telegraph, float activeTime, Color color)
         {
-            if (_shardSprite != null) return _shardSprite;
-            const int w = 16, h = 40;
-            Texture2D tex = new Texture2D(w, h, TextureFormat.ARGB32, false);
-            for (int y = 0; y < h; y++)
+            _sr = sr;
+            _col = col;
+            _length = length;
+            _width = width;
+            _telegraph = telegraph;
+            _activeTime = activeTime;
+            _color = color;
+
+            transform.localScale = new Vector3(_length, Mathf.Max(0.09f, _width * 0.16f), 1f);
+            _sr.color = new Color(_color.r, _color.g, _color.b, 0.38f);
+        }
+
+        private void Update()
+        {
+            _timer += Time.deltaTime;
+            if (!_activated)
             {
-                float progress = (float)y / (h - 1);
-                float halfWidth = (w * 0.46f) * Mathf.Sin(progress * Mathf.PI);
-                for (int x = 0; x < w; x++)
+                // Пульсация предупреждающей линии
+                float pulse = 0.28f + Mathf.PingPong(_timer * 6f, 0.25f);
+                _sr.color = new Color(_color.r, _color.g, _color.b, pulse);
+
+                if (_timer >= _telegraph)
                 {
-                    float dx = Mathf.Abs(x - (w - 1) * 0.5f);
-                    tex.SetPixel(x, y, dx <= halfWidth ? Color.white : Color.clear);
+                    _activated = true;
+                    _timer = 0f;
+                    _col.enabled = true;
+                    transform.localScale = new Vector3(_length, _width, 1f);
+                    _sr.color = new Color(1f, 1f, 1f, 0.96f);
                 }
             }
-            tex.Apply();
-            _shardSprite = Sprite.Create(tex, new Rect(0, 0, w, h), new Vector2(0.5f, 0.5f), 32f);
-            return _shardSprite;
+            else
+            {
+                float p = Mathf.Clamp01(_timer / _activeTime);
+                _sr.color = Color.Lerp(Color.white, new Color(_color.r, _color.g, _color.b, 0.1f), p);
+                transform.localScale = new Vector3(_length, _width * (1f - p * 0.72f), 1f);
+
+                if (_timer >= _activeTime)
+                {
+                    Destroy(gameObject);
+                }
+            }
         }
     }
 
-    public class NightmareProjectile : MonoBehaviour
+    public class RotatingCrossBehaviour : MonoBehaviour
     {
-        private Rigidbody2D _rb;
+        private float _telegraph;
+        private float _rotSpeed;
+        private float _duration;
+        private float _timer;
+        private bool _active;
+        private readonly List<SpriteRenderer> _srs = new List<SpriteRenderer>();
+        private readonly List<BoxCollider2D> _cols = new List<BoxCollider2D>();
+        private Color _color;
+        private float _length;
+        private float _width;
+
+        public void Init(int arms, float length, float width, float telegraph, float rotSpeedDeg, float duration, Color color, int damage)
+        {
+            _length = length;
+            _width = width;
+            _telegraph = telegraph;
+            _rotSpeed = rotSpeedDeg;
+            _duration = duration;
+            _color = color;
+
+            for (int i = 0; i < arms; i++)
+            {
+                GameObject arm = new GameObject("CrossArm_" + i);
+                arm.transform.SetParent(transform, false);
+                arm.transform.localRotation = Quaternion.Euler(0f, 0f, (360f * i) / arms);
+                arm.transform.localPosition = arm.transform.localRotation * new Vector3(length * 0.5f, 0f, 0f);
+                arm.transform.localScale = new Vector3(length, width * 0.18f, 1f);
+                arm.layer = 17;
+
+                var sr = arm.AddComponent<SpriteRenderer>();
+                sr.sprite = NightmareBossController.GetPixelSprite();
+                sr.color = new Color(color.r, color.g, color.b, 0.35f);
+                sr.sortingOrder = 53;
+
+                var col = arm.AddComponent<BoxCollider2D>();
+                col.isTrigger = true;
+                col.size = new Vector2(1f, 1f);
+                col.enabled = false;
+
+                var dmg = arm.AddComponent<DamageHero>();
+                dmg.damageDealt = damage;
+                dmg.hazardType = 1;
+
+                _srs.Add(sr);
+                _cols.Add(col);
+            }
+        }
+
+        private void Update()
+        {
+            _timer += Time.deltaTime;
+            if (!_active)
+            {
+                if (_timer >= _telegraph)
+                {
+                    _active = true;
+                    _timer = 0f;
+                    for (int i = 0; i < _cols.Count; i++)
+                    {
+                        _cols[i].enabled = true;
+                        _srs[i].color = new Color(_color.r, _color.g, _color.b, 0.94f);
+                        _srs[i].transform.localScale = new Vector3(_length, _width, 1f);
+                    }
+                }
+            }
+            else
+            {
+                transform.Rotate(0f, 0f, _rotSpeed * Time.deltaTime);
+                if (_timer >= _duration)
+                {
+                    Destroy(gameObject);
+                }
+            }
+        }
+    }
+
+    public class PhantomDashBehaviour : MonoBehaviour
+    {
         private Vector2 _velocity;
-        private float _life;
-        private bool _homing;
+        private float _delay;
+        private float _lifetime;
+        private float _timer;
 
-        public void Init(Rigidbody2D rb, Vector2 velocity, float lifetime, bool homing)
+        public void Init(Vector2 velocity, float delay, float lifetime)
         {
-            _rb = rb;
             _velocity = velocity;
-            _life = lifetime;
-            _homing = homing;
+            _delay = delay;
+            _lifetime = lifetime;
         }
 
         private void Update()
         {
-            _life -= Time.deltaTime;
-            if (_life <= 0f)
+            _timer += Time.deltaTime;
+            if (_timer >= _delay)
+            {
+                transform.position += (Vector3)(_velocity * Time.deltaTime);
+            }
+            if (_timer >= _delay + _lifetime)
             {
                 Destroy(gameObject);
-                return;
-            }
-
-            if (_homing && HeroController.instance != null && _rb != null)
-            {
-                Vector2 dir = ((Vector2)(HeroController.instance.transform.position - transform.position)).normalized;
-                _velocity = Vector2.Lerp(_velocity, dir * _velocity.magnitude, Time.deltaTime * 2.1f);
-                _rb.velocity = _velocity;
             }
         }
     }
 
-    public class ShadowCloneBehaviour : MonoBehaviour
+    public class DelayedSequenceRunner : MonoBehaviour
     {
-        private Transform _owner;
-        private ModSettings _settings;
-        private float _pulseTimer = 1.6f;
+        private int _remaining;
+        private float _interval;
+        private float _timer;
+        private System.Action _action;
 
-        public void Init(Transform owner, ModSettings settings)
+        public void Init(int count, float interval, System.Action action)
         {
-            _owner = owner;
-            _settings = settings;
+            _remaining = count;
+            _interval = interval;
+            _action = action;
+            _timer = 0f;
         }
 
         private void Update()
         {
-            if (_owner == null)
+            _timer -= Time.deltaTime;
+            if (_timer <= 0f)
             {
-                Destroy(gameObject);
-                return;
-            }
-
-            HeroController hero = HeroController.instance;
-            if (hero == null) return;
-
-            float speed = 4.3f * Mathf.Clamp(_settings.SpeedMultiplier, 1f, 2.1f);
-            Vector3 target = hero.transform.position;
-            transform.position = Vector3.MoveTowards(transform.position, target, speed * Time.deltaTime);
-
-            float s = 1.15f + Mathf.Sin(Time.time * 8f) * 0.12f;
-            transform.localScale = Vector3.one * s;
-
-            _pulseTimer -= Time.deltaTime;
-            if (_pulseTimer <= 0f)
-            {
-                _pulseTimer = Mathf.Max(1.2f, 2.3f / Mathf.Max(1f, _settings.SpeedMultiplier * 0.8f));
-                transform.position += (target - transform.position).normalized * 1.9f;
+                _action?.Invoke();
+                _remaining--;
+                _timer = _interval;
+                if (_remaining <= 0)
+                    Destroy(gameObject);
             }
         }
     }
